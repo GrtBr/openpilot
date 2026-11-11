@@ -118,7 +118,8 @@ comfortable acceleration for the scene. The planner's only speed controller is t
 candidate, which `min()` discards whenever the model is more conservative. The component that
 knows the target cannot win; the component that wins does not know the target.
 
-  hook 11 `far_lead_candidates()`     — grt/far_lead.py. One more `min()` candidate, same
+  hook 11 `far_lead_candidates()`     — grt/far_lead.py. PAUSED 2026-11-11 (shadow only, see
+                                        _HOOK11_PAUSED). One more `min()` candidate, same
                                         family as hook 2. RELAXED ONLY. Fills a hole measured
                                         2026-08-25 10:49: on this vision-only car,
                                         `radarState.leadOne.vRel` averaged -1.56 m/s while the
@@ -673,6 +674,14 @@ def _accel_ramp_singleton():
 _far_lead = None
 _far_lead_broken = False
 
+# PAUSED 2026-11-11, operator's request. The state machine and its recorders (11b/11c/11d, D4/D5)
+# still run every frame so lead_filter.log keeps measuring what hook 11 WOULD have done, but its
+# candidate never reaches the planner's min(): far_lead_candidates() returns []. Its arm/fr/driver
+# records are therefore VIRTUAL from this date -- each process run writes one {"ev": "paused"} record
+# first so an analysis can tell. Set False (and reboot) to resume.
+_HOOK11_PAUSED = True
+_hook11_paused_logged = False
+
 
 def _far_lead_singleton():
   """Return hook 11's state, or None if it cannot be built (latched, as above)."""
@@ -746,6 +755,13 @@ def far_lead_candidates(sm, v_ego: float, stock_min: float) -> list:
       _log_exception("hook 11 pedal log")
     observe_front_run(out, float(stock_min), lead, float(v_ego))   # hook 11c: measurement only
     observe_severity(fl)                                            # hook 11d: measurement only
+    if _HOOK11_PAUSED:
+      global _hook11_paused_logged
+      if not _hook11_paused_logged:
+        _hook11_paused_logged = True
+        _lead_write({"ev": "paused", "t": round(time.monotonic(), 2), "hook": 11,
+                     "why": "hook 11 paused: shadow only, its candidate is not in the min()"})
+      return []
     return out
   except Exception:
     _log_exception("far_lead_candidates")

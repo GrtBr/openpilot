@@ -9,6 +9,31 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
+## 2026-11-11 — hook 11 PAUSED (shadow only), operator decision, DEPLOYED
+
+Operator: "I want to pause hook-11". Hook 11's candidate no longer reaches the planner's `min()`; nothing else changed.
+
+### Change
+- `openpilot/grt/hooks.py`: `_HOOK11_PAUSED = True`. `far_lead_candidates()` still runs `fl.step()` and the 11b/11c/11d
+  recorders and the D4/D5 pedal records every frame, then returns `[]`. So `lead_filter.log` keeps recording what hook 11
+  WOULD have done; its `arm`/`fr`/`driver` records are virtual from this date. Each process run writes one
+  `{"ev": "paused", "hook": 11}` record first. Header docstring notes the pause.
+- `openpilot/grt/tests/test_hooks.py`: the "logging failure does not change hook 11's candidates" check now runs with the
+  pause off (the unpaused contract still holds for a resume); new checks: an armed hook 11 returns `[]` every frame while
+  paused, one `paused` record per run, the deployed source has the pause on.
+- Hook 12 is independent (reads no hook 11 state) and unchanged. Hooks 1-10 unchanged.
+- To resume: `_HOOK11_PAUSED = False`, deploy, reboot.
+
+### Verified
+- On the comma4, scratch tree first, then the live tree: all 13 grt test files pass (test_hooks 92/92, test_far_lead
+  162/162, test_danger_hook 101/101, the rest all PASS, 0 FAIL).
+- Deployed by ssh (backup `/data/grt_backup/20261111_094332/`, fsync + atomic rename), rebooted. After boot, caches
+  dropped: md5 `hooks.py` ab149d7c20f25cf83de6bac9d72142bf, `tests/test_hooks.py` b5b734eb03bc3eec8f141ca22cd81700, 0 NUL
+  bytes; plannerd running; `lead_filter.log` has the `paused` record (t 26.67); danger_hook heartbeats normal; no grt
+  exceptions in swaglog.
+
+---
+
 ## 2026-10-22 — tile generator ver4 (traffic islands), committed, NOT built or deployed
 
 No code in this checkout changed, and the deployed tiles are still the 2026-10-13 ver3b set. This entry only records the

@@ -526,13 +526,27 @@ def test_hook11_pedal_outcomes():
     def boom(*a, **k):
       raise RuntimeError("logging failure")
     hooks._hook11_pedal_log = boom
+    saved_paused = hooks._HOOK11_PAUSED
+    hooks._HOOK11_PAUSED = False                 # the unpaused contract, so it still holds when hook 11 resumes
     try:
       out = hooks.far_lead_candidates(SMp(), 25.0, 0.0)
     finally:
       hooks._hook11_pedal_log = saved_log
+      hooks._HOOK11_PAUSED = saved_paused
     check("a logging failure does not change hook 11's returned candidates", out == [(-0.6, "lead0", False)])
     check("the pedal logger is called inside its own try in far_lead_candidates",
           "_hook11_pedal_log(fl, was_armed" in (GRT / "hooks.py").read_text())
+    # PAUSE (2026-11-11): the state machine still runs and arms, but nothing reaches the planner.
+    f = fresh(); rec.clear()
+    hooks._HOOK11_PAUSED = True; hooks._hook11_paused_logged = False
+    try:
+      outs = [hooks.far_lead_candidates(SMp(), 25.0, 0.0) for _ in range(5)]
+    finally:
+      hooks._HOOK11_PAUSED = saved_paused
+    check("paused: an ARMED hook 11 returns [] every frame", f.armed and all(o == [] for o in outs))
+    check("paused: exactly one 'paused' record per process run",
+          len([r for r in rec if r.get("ev") == "paused" and r.get("hook") == 11]) == 1)
+    check("hook 11 is paused in the deployed source", "\n_HOOK11_PAUSED = True\n" in (GRT / "hooks.py").read_text())
   finally:
     hooks._lead_write = saved_w
     hooks._front_run = saved_fr
