@@ -597,6 +597,47 @@ def test_boost():
   check("DangerController default: no boost (the replays' EarlyMode)", c0.boost is False)
 
 
+# ------------------------------------------------------------------------------------------------ 14. pre record
+def test_pre():
+  print("\n14. 'pre' record (FINDINGS 83b): model lead prob and p6 over the 10 s before each trigger")
+  r = Rec()
+  for i in range(300):                                     # 15 s of gate-failing frames, prob 0.25 with gaps, p6 0.02
+    r.frame(p6=0.02, prob=None if i % 10 == 0 else 0.25)
+  for _ in range(dh.GATE_HOLD):
+    r.frame()
+  kinds = [x.get("ev") for x in r.recs if x.get("ev") != "hb"]
+  tr, pre = r.ev("trigger"), r.ev("pre")
+  check("one 'pre' record, written straight after the trigger record, same t",
+        len(pre) == 1 and kinds.index("pre") == kinds.index("trigger") + 1 and pre[0]["t"] == tr[0]["t"])
+  p = pre[0]
+  check("every frame of the last 10 s: n 201, dt -10.0 .. 0.0, three equal-length lists",
+        p["n"] == 201 and p["dt"][0] == -10.0 and p["dt"][-1] == 0.0 and len(p["prob"]) == len(p["p6"]) == 201)
+  check("the trigger frame's own values are last (prob 0.9, p6 0.1)", p["prob"][-1] == 0.9 and p["p6"][-1] == 0.1)
+  check("an unavailable prob is logged as null", None in p["prob"])
+  check("means over -10 .. -4 s skip nulls: prob 0.25, p6 0.02", p["prob_mean"] == 0.25 and p["p6_mean"] == 0.02
+        and p["mean_span"] == [-10.0, -4.0])
+  r = triggered()
+  p = r.ev("pre")[0]
+  check("a trigger 0.45 s after start: only the frames there are (n 10), means null (none in -10 .. -4)",
+        p["n"] == 10 and p["prob_mean"] is None and p["p6_mean"] is None)
+  r = Rec()
+  for _ in range(1000):
+    r.frame(p6=0.0)
+  check("the per-frame buffer stays bounded", len(r.h.pre_buf) <= round(dh.PRE_S / DT) + 20)
+  errs = []
+  r = Rec(); r.h.log_exception = errs.append
+
+  def boom(now):
+    raise RuntimeError("boom")
+  r.h._write_pre = boom
+  for _ in range(dh.GATE_HOLD):
+    o = r.frame()
+  check("a 'pre' failure: still triggered and braking on that frame, trigger record kept, exception reported",
+        r.h.ctl is not None and len(o) == 1 and o[0][0] < 0 and len(r.ev("trigger")) == 1 and errs)
+  o = r.frame()
+  check("...and the next frame brakes on as normal", r.h.ctl is not None and len(o) == 1)
+
+
 def main():
   test_gate()
   test_window()
@@ -612,6 +653,7 @@ def main():
   test_pedals()
   test_fixtures()
   test_boost()
+  test_pre()
   check("DangerController keeps EarlyMode's keyword names (the replays import it as EarlyMode)",
         all(k in dh.DangerController.__init__.__code__.co_varnames
             for k in ("A1", "CAP", "WAIT", "JERK", "ENTRY", "TRUST", "DT", "TEST", "F_STOP", "z0")))

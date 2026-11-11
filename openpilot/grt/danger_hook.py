@@ -44,6 +44,8 @@ need = c^2 / (2 (z - (1.75 v_lead + 6))), never softer than -A1 while the median
 RELEASES: lead pulling away (camera range growing against our travel, held D_NEG_S); closing ended in stage 2; 5 s in
 stage 1 without the lead inside 90 m; 2 s test 'moving'; lead lost (model lead prob < PROB_MIN) > LEAD_LOST_S; pedal;
 longActive off; personality.
+LOGGING: each trigger record is followed by a 'pre' record -- model lead prob and p6 on every frame of the PRE_S
+before it (FINDINGS 83b: false triggers had a target hovering near 105 m beforehand, needed ones a new far target).
 PEDALS FIRST (D4/D5): throttle -> release, outcome "false"; brake -> release, outcome "fail" (both -> "fail"); checked
 before longActive and personality every frame, and a pedal within 5 frames of any other release claims that release.
 These are the operator's review labels, not a verdict on the hook.
@@ -62,6 +64,7 @@ replays import it as `from openpilot.grt.danger_hook import DangerController as 
 """
 import json
 import os
+from collections import deque
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalPlanSource
@@ -114,6 +117,8 @@ PEDAL_WINDOW = 5             # frames (0.25 s) a pedal may still claim a release
 # ---- logging (DANGER_HOOK_HANDOFF.md section 6) ----
 LOG_MAX_BYTES = 4 * 1024 * 1024
 HEARTBEAT_S = 30.0
+PRE_S = 10.0                 # 'pre' record: model lead prob and p6, every frame, this long before each trigger
+PRE_MEAN = (-10.0, -4.0)     # ... and their means over this span (FINDINGS 83b: hovering target vs new far target)
 
 
 def _median(v):
@@ -258,6 +263,7 @@ class DangerHook:
     self.win_t0 = None              # when the window opened (trigger record)
     self.last_dRel = 0.0            # last published dRel (trigger record)
     self.da_buf = []                # (t, model desiredAcceleration) over the last BOOST_S
+    self.pre_buf = deque(maxlen=round(PRE_S / DT_MDL) + 20)   # (t, prob, p6) every frame; trimmed by time at trigger
     self.frame_ok = False           # this frame passed the gate's per-frame conditions (re-trigger hold)
     self.hold_frames = 0            # consecutive gate-False frames since a release
     self.need_hold = False
@@ -335,6 +341,7 @@ class DangerHook:
     if da is not None:
       self.da_buf.append((now, da))
     self.da_buf = [p for p in self.da_buf if now - p[0] <= BOOST_S + 1e-6]
+    self.pre_buf.append((now, prob, p6))
     relaxed = personality == "relaxed"
     pedal = "brake" if brake else ("gas" if gas else None)
     self._heartbeat(now)
@@ -419,7 +426,28 @@ class DangerHook:
                     "prob": round(prob, 3), "published": sum(w[1] for w in self.win),
                     "win_s": round(now - self.win_t0, 2), "da_min": round(da_min, 3) if da_min is not None else None,
                     "boost": boost})
+    try:
+      self._write_pre(now)
+    except Exception:
+      if self.log_exception is not None:
+        self.log_exception("danger_hook pre record")
     self.win = []
+
+  def _write_pre(self, now):
+    """The 'pre' record: model lead prob and p6 on every frame of the PRE_S before this trigger (dt from the trigger
+    frame, null where unavailable), and their means over PRE_MEAN. Logging only -- nothing reads it back."""
+    pre = [p for p in self.pre_buf if now - p[0] <= PRE_S + 1e-6]
+
+    def rnd(v, n):
+      return round(v, n) if v is not None else None
+
+    def mean(i):
+      v = [p[i] for p in pre if PRE_MEAN[0] - 1e-6 <= p[0] - now <= PRE_MEAN[1] + 1e-6 and p[i] is not None]
+      return rnd(_mean(v), 4) if v else None
+    self.log.write({"ev": "pre", "t": round(now, 2), "s": PRE_S, "n": len(pre),
+                    "dt": [round(p[0] - now, 2) for p in pre], "prob": [rnd(p[1], 3) for p in pre],
+                    "p6": [rnd(p[2], 4) for p in pre], "prob_mean": mean(1), "p6_mean": mean(2),
+                    "mean_span": list(PRE_MEAN)})
 
   def _release(self, now, reason, v_ego):
     e, c = self.ev, self.ctl

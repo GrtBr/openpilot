@@ -9,6 +9,36 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
+## 2026-11-11 — hook 12 `pre` record (10 s of model lead prob + p6 before each trigger), logging only, DEPLOYED
+
+Operator asked for it after FINDINGS §83b. In the traced cases, false triggers had a target hovering near 105 m for the
+whole 10 s beforehand (mean prob 0.23-0.31 over -10..-4 s). Needed ones had a new far target (0.02-0.15). Rlogs are purged
+after about a week, so each trigger now carries this evidence itself.
+
+### Change
+- `openpilot/grt/danger_hook.py`: `step()` appends (t, leadsV3[0].prob, p6) to a bounded deque every frame. Every
+  `trigger` record is now followed by one `{"ev": "pre"}` record with the same t. It holds `n`, `dt` (seconds from the
+  trigger frame, -10.0 .. 0.0), `prob` and `p6` lists for every frame of the last `PRE_S` = 10 s (null where unavailable),
+  and `prob_mean`/`p6_mean` over `PRE_MEAN` = -10..-4 s (nulls skipped). About 4 KB per trigger. Nothing reads it back,
+  and the gate, trigger and braking are unchanged. `_write_pre` is wrapped: a failure is reported via `log_exception`,
+  and the trigger still brakes on that frame.
+- The `trigger` record is unchanged. Log readers that dispatch on `ev` ignore the new record.
+- `openpilot/grt/tests/test_danger_hook.py`: new section 14 (9 checks). It covers placement and t, 201 frames over
+  -10..0, the trigger frame last, nulls, means skipping nulls, short history (n 10, means null), a bounded buffer, and a
+  failing `pre` that still triggers and brakes.
+
+### Verified
+- Pi5: test_danger_hook 110/110, test_hooks 92/92.
+- comma4 scratch tree (`/data/tmp/h12p`, removed afterwards): all 12 grt test files pass. Results: test_danger_hook
+  110/110, test_hooks 92/92, test_far_lead 162/162, test_scc_map 59/59, test_set_speed 82/82, schema 43/43, and the rest
+  ALL PASS.
+- Deployed by ssh: backup `/data/grt_backup/20261111_111519/`, fsync + atomic rename, then reboot. After boot, with caches
+  dropped: md5 `danger_hook.py` 135649d694d58989afb28d2ff55c5b4b, `tests/test_danger_hook.py`
+  e23d1b04fb613b0226ab6254f24140a7, 0 NUL bytes. plannerd is running, fresh danger_hook heartbeats follow the boot, and
+  plannerd logged no errors in swaglog. The first `pre` record will come with the next trigger.
+
+---
+
 ## 2026-11-11 — hook 11 PAUSED (shadow only), operator decision, DEPLOYED
 
 Operator: "I want to pause hook-11". Hook 11's candidate no longer reaches the planner's `min()`; nothing else changed.
