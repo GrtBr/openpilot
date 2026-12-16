@@ -9,6 +9,34 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
+## 2026-12-16 — tile generator ver4: no more U-turn predictions at carriageway merges, committed, NOT built or deployed
+
+No code in this checkout changed; the car still runs the 2026-10-12 ver3b tiles. Generator change: sunnypilot `300e6f1975`
+(branch `precompute-curvature-and-added-stop-signs`, local commit, not pushed).
+
+WHY. Route 00000411, 2026-12-15, two bookmarks on Knysna St, George (12:37:57 and 12:39:07 SAST): the car braked on a
+straight road at up to -0.65 m/s^2 until the driver pressed gas. `mapCurveSpeed` was 52.8 and 31.2 km/h. Replaying the GPS
+through mapd `f389f05`'s own code gives exactly those speeds. Where the dual carriageway becomes one road, NextWay picked the
+OPPOSITE carriageway (it starts at the merge node, same name) and mapd slowed for the hairpin. NextWay's only geometric test
+is a circumradius, and it keeps the first of equal-scoring ways in a tile.
+
+WHAT. `_merge_order` + `_settle_merges`: the road ahead is written before the opposite carriageway; where lane counts differ,
+the opposite carriageway's first segment becomes its own sub-way with lanes unknown. No coordinate, kappa or hazard changes.
+
+REJECTED. (1) Smoothing the merge kink: the kink alone gives ~133 km/h, it was never the cause. (2) Extra collinear guard
+nodes so the U-turn fails the circumradius test: worked, but created 386 places with lower curve speeds.
+
+VERIFIED (Garden Route clip, 52 tiles, ver4 before vs after).
+- Every way and direction through mapd's real code (45,007): merge nodes predicting a U-turn 74 -> 9 of 354; no new U-turns;
+  no curve speed lowered on an unchanged path.
+- 44 recorded drives replayed: 14 slowdowns removed or eased; 4 passes of one real roundabout go 24 -> 21 km/h.
+- `parity_check_ver4` 1a and 1c PASS. `test_merge_order_ver4.py` 12 pass, 8 of 8 mutations killed.
+
+REMAINING. 9 merges where the road ahead has another name still predict a U-turn (mapd matches names first). The complete fix
+is a turn-angle reject in mapd's NextWay. Harness: `analysis/lead_filter/tools/mapd_replay/`.
+
+---
+
 ## 2026-11-11 — hook 12 `pre` record (10 s of model lead prob + p6 before each trigger), logging only, DEPLOYED
 
 Operator asked for it after FINDINGS §83b. In the traced cases, false triggers had a target hovering near 105 m for the
