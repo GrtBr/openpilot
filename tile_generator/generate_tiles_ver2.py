@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+"""
+generate_tiles_ver2.py — Generate mapd offline tile files from an OSM PBF.
+
+ver2 — curve-aware κ. Curvature is computed over *chains* of topologically-
+connected OSM ways, not one way at a time. A real road curve that straddles
+an OSM way boundary is therefore computed as one continuous curve instead of
+two half-curves whose apex is lost to the per-way endpoint drop.
+
+Chains are an offline intermediate only: each way's nodes still land in the
+same per-way tile record, with the chain-computed κ. Continuation at a way
+endpoint mirrors the runtime NextWay priority (name → exact ref → partial ref
+→ bearing continuity); `*_link` ramps are transparent (a slip-road peeling off
+a through-road does not fork the chain); a chain terminates at a true junction,
+a one-way conflict, a σ-class change, or a road-importance change. Tile format
+identical to generate_tiles.py.
+
+κ is suppressed (written as 0.0 → runtime live-fallback) at two classes of
+node whose curvature is a topological artefact rather than road geometry:
+
+  • junction nodes — referenced by ≥3 drivable ways (matches the
+    `WAY_COUNT_THRESHOLD = 3` hard gate in parity_check_ver2.py), and
+  • dead-end nodes — the terminus of a single way with nothing continuing.
+
+Blocked nodes stay in the chain geometry (removing them would distort their
+neighbours' κ); only the κ emitted *at* them is dropped.
+
+Chains are seeded least-important road type first (`_HIGHWAY_IMPORTANCE`), so
+where two chains would ever write the same node the more important road type
+writes last and wins.
+
+Run on any machine with 8 GB+ RAM.  Output tiles are byte-compatible with
+the Go `mapd generate` command and can be rsync'd straight to comma4.
+
+Usage:
+    python generate_tiles_ver2.py [path_to.osm.pbf]
+
+    If no path is supplied a file-picker dialog opens (requires tkinter).
+
+Requirements:
+    pip install osmium pycapnp numpy
+"""
+
+import collections
+import math
+import os
+import sys
+import tempfile
+import time
+
+def _check_deps():
+    missing = []
+    for pkg, pip_name in [('numpy', 'numpy'), ('osmium', 'osmium'), ('capnp', 'pycapnp')]:
+        try:
+            __import__(pkg)
+        except ImportError:
+            missing.append(pip_name)
+    if missing:
+        print("Missing required packages.  Install with:")
+        print(f"    pip install {' '.join(missing)}")
+        sys.exit(1)
+
+_check_deps()
+
+import numpy as np
+import osmium
+import capnp  # pycapnp
+
+# ── Constants (must match mapd settings/const.go) ────────────────────────────
+
+AREA_BOX  = 0.25   # tile size in degrees  (AREA_BOX_DEGREES)
+GROUP_BOX = 2.0    # directory bucket size  (GROUP_AREA_BOX_DEGREES)
+OVERLAP   = 0.01   # matches mapd CLI --overlap default
+
+# Synthetic hazard string written into Coordinates.hazard for nodes that the
+# T-junction detector classifies as the stem-side terminus of a T.  Mirrors the
+# OSM-tag-style label `highway=T-Junction` requested by the operator; the
+# runtime reads it verbatim via NodeHazardAtJunction.
+_T_JUNCTION_HAZARD = 'T-Junction'
+
+# ── Cap'n Proto schema ───────────────────────────────────────────────────────
+# Identical to mapd_source/cereal/offline/offline.capnp but with the Go-
+# specific annotations stripped (pycapnp doesn't understand them).
+
+_SCHEMA = """
+@0xda3a0d9284ca402f;
+
+struct Way {
+  name             @0  :Text;
+  ref              @1  :Text;
+  maxSpeed         @2  :Float64;
+  minLat           @3  :Float64;
+  minLon           @4  :Float64;
+  maxLat           @5  :Float64;
+  maxLon           @6  :Float64;
+  nodes            @7  :List(Coordinates);
+  lanes            @8  :UInt8;
+  advisorySpeed    @9  :Float64;
+  hazard           @10 :Text;
+  oneWay           @11 :Bool;
+  maxSpeedForward  @12 :Float64;
+  maxSpeedBackward @13 :Float64;
+  highway          @14 :Text;
+}
+
+struct Coordinates {
+  latitude  @0 :Float64;
+  longitude @1 :Float64;
+  hazard    @2 :Text;
+  curvature @3 :Float64;
+}
+
+struct Offline {
+  minLat  @0 :Float64;
+  minLon  @1 :Float64;
+  maxLat  @2 :Float64;
+  maxLon  @3 :Float64;
+  ways    @4 :List(Way);
+  overlap @5 :Float64;
+}
+"""
+
+
+def _load_schema():
+    """Write schema to a temp file and load it via pycapnp."""
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.capnp',
+                                     delete=False, encoding='utf-8') as tf:
+        tf.write(_SCHEMA)
+        path = tf.name
+    try:
+        return capnp.load(path)
+    finally:
+        os.unlink(path)
+
+
+# ── File picker ───────────────────────────────────────────────────────────────
+
+def _get_pbf_path():
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        return sys.argv[1]
+    try:
+        import tkinter
+        import tkinter.filedialog
+        root = tkinter.Tk()
+        root.withdraw()
+        path = tkinter.filedialog.askopenfilename(
+            title="Select OSM PBF file",
+            filetypes=[("OSM PBF", "*.pbf *.osm.pbf"), ("All files", "*.*")],
+        )
+        root.destroy()
+        if not path:
+            sys.exit("No file selected.")
+        return path
+    except Exception:
+        path = input("Path to .osm.pbf file: ").strip()
+        if not os.path.isfile(path):
+            sys.exit(f"File not found: {path}")
+        return path
+
+
+# ── OSM tag helpers ───────────────────────────────────────────────────────────
+
+def _parse_maxspeed(s):
+    """Convert OSM maxspeed string → m/s.  Matches Go ParseMaxSpeed exactly."""
+    if not s:
+        return 0.0
+    parts = s.split(' ', 1)
+    try:
+        n = int(parts[0])
+    except (ValueError, IndexError):
+        return 0.0
+    if len(parts) == 1:
+        return 0.277778 * n          # bare number → km/h
+    unit = parts[1]
+    if unit in ('kph', 'km/h', 'kmh'):
+        return 0.277778 * n
+    if unit == 'mph':
+        return 0.44704 * n
+    if unit == 'knots':
+        return 0.514444 * n
+    return 0.0
+
+
+def _extract_node_hazard(tags):
+    """Return hazard string for an OSM node.  Matches Go extractNodeHazard."""
+    hw = tags.get('highway') or ''
+    if hw in ('stop', 'give_way', 'turning_circle', 'mini_roundabout'):
+        return hw
+    if (tags.get('junction') or '') == 'roundabout':
+        return 'roundabout'
+    if (tags.get('barrier') or '') == 'toll_booth':
+        return 'toll_booth'
+    rw = tags.get('railway') or ''
+    if rw in ('level_crossing', 'railway_crossing'):
+        return rw
+    tc = tags.get('traffic_calming') or ''
+    if tc and tc not in ('painted_island', 'surface', 'marking'):
+        return 'traffic_calming'
+    return ''
+
+
+def _t_junction_road_key(tags):
+    """Road identifier used to group connected ways during T-junction detection.
+
+    Priority matches GrtTest.py: official_ref → ref → name → '_unnamed'.
+    Two ways with the same key count as the same road (the through-road
+    crossbar of a T); a way whose key is unique among the candidate node's
+    connections is the stem.  '_unnamed' acts as a single shared bucket for
+    all nameless ways, mirroring GrtTest.py's 'Unnamed Road' fallback.
+    """
+    return (tags.get('official_ref') or tags.get('ref')
+            or tags.get('name') or '_unnamed')
+
+
+# ── Pass 1: node collector ────────────────────────────────────────────────────
+
+class _NodeCollector(osmium.SimpleHandler):
+    """Collect every node's id/lat/lon plus hazard-tagged node ids."""
+
+    def __init__(self):
+        super().__init__()
+        self._ids  = []
+        self._lats = []
+        self._lons = []
+        self.tagged_nodes = {}   # node_id (int) → hazard string
+        self.count = 0
+
+    def node(self, n):
+        self._ids.append(n.id)
+        self._lats.append(n.location.lat)
+        self._lons.append(n.location.lon)
+        h = _extract_node_hazard(n.tags)
+        if h:
+            self.tagged_nodes[n.id] = h
+        self.count += 1
+        if self.count % 5_000_000 == 0:
+            print(f"    nodes read: {self.count:,}", flush=True)
+
+    def build_array(self):
+        """Return a structured numpy array sorted by node id."""
+        dtype = np.dtype([('id', np.int64), ('lat', np.float32), ('lon', np.float32)])
+        arr = np.empty(len(self._ids), dtype=dtype)
+        arr['id']  = self._ids
+        arr['lat'] = self._lats
+        arr['lon'] = self._lons
+        order = np.argsort(arr['id'], kind='stable')
+        # Free lists before returning the sorted array
+        self._ids = self._lats = self._lons = None
+        return arr[order]
+
+
+# ── Drivable highway filter ──────────────────────────────────────────────────
+
+# Only include drivable highway types — skipping footways, cycleways, tracks,
+# steps, etc. cuts dense urban tiles from 100+ MB down to a few MB.
+_DRIVABLE = {
+    'motorway', 'motorway_link',
+    'trunk', 'trunk_link',
+    'primary', 'primary_link',
+    'secondary', 'secondary_link',
+    'tertiary', 'tertiary_link',
+    'unclassified', 'residential',
+    'living_street', 'road',
+}
+
+# Per-class Gaussian σ (metres) for the κ precompute pipeline.
+# Residential/unclassified roads have sparser OSM nodes — σ=15 m suffices.
+# Major high-speed roads (motorway/trunk/primary/secondary/tertiary family +
+# living_street, road) are typically densely traced (~10 m node spacing) and
+# carry OSM mapping noise that needs heavier smoothing — σ=30 m. The
+# distinction must match parity_check.py's lookup; both scripts read this
+# table the same way to keep Phase 1.5 parity strict (1e-12 tolerance).
+_SIGMA_LOW       = 15.0
+_SIGMA_HIGH      = 30.0
+_SIGMA_FALLBACK  = _SIGMA_LOW   # for highways not in _DRIVABLE (shouldn't happen)
+
+_HIGHWAY_SIGMA_LOW = {'residential', 'unclassified'}
+
+
+def _sigma_for_highway(tag):
+    """Return the Gaussian σ (m) to use for a way of OSM highway tag `tag`."""
+    if tag in _HIGHWAY_SIGMA_LOW:
+        return _SIGMA_LOW
+    if tag in _DRIVABLE:
+        return _SIGMA_HIGH
+    return _SIGMA_FALLBACK
+
+
+# Road-importance rank, ascending = least important first.  Used for two
+# things in the κ pass (Pass 1.6):
+#
+#   • seed order — chains are grown starting from the least important road
+#     types, so when two chains would write κ to the same node the more
+#     important road type runs later and its value wins the dict.
+#   • chain gate — a chain never crosses an importance change, so a tertiary
+#     chain can never absorb a secondary way and stamp minor-road κ onto it.
+#     Ranks are unique per tag, so in effect a chain holds to a single highway
+#     tag.  Trade-off: a curve straddling a genuine mid-curve reclassification
+#     is split into two chains, and residential↔unclassified no longer merge
+#     the way the σ gate alone allowed.  Measured cost on a Garden Route clip:
+#     0.3% of κ nodes, 19 extra chains out of ~3,400.
+#
+# `*_link` ramps rank just below their parent class.  Unknown tags rank -1
+# (least important); they never reach here in practice since Pass 1.5 only
+# records ways whose highway tag is in _DRIVABLE.
+_HIGHWAY_IMPORTANCE = {
+    'road':           0,
+    'living_street':  1,
+    'residential':    2,
+    'unclassified':   3,
+    'tertiary_link':  4,
+    'tertiary':       5,
+    'secondary_link': 6,
+    'secondary':      7,
+    'primary_link':   8,
+    'primary':        9,
+    'trunk_link':    10,
+    'trunk':         11,
+    'motorway_link': 12,
+    'motorway':      13,
+}
+
+
+def _importance_for_highway(tag):
+    """Return the road-importance rank of OSM highway tag `tag` (higher = more
+    important).  Unknown tags sort as least important."""
+    return _HIGHWAY_IMPORTANCE.get(tag, -1)
+
+# ── Pass 1.5: T-junction scanner ────────────────────────────────────────────
+#
+# OSM has no `highway=T-Junction` tag; T-junctions are a geometric property of
+# how drivable ways connect.  This pass scans every drivable way and records,
+# for every node referenced by any drivable way, the (road_key, is_terminating)
+# pairs that describe each membership.  After the scan the post-processor
+# applies the GrtTest.py rule:
+#
+#   • 2 or 3 connected highway ways (i.e. 2 or 3 entries for the node)
+#   • exactly 2 distinct road identifiers across those entries
+#   • one identifier corresponds to a single way that *terminates* at the node
+#     (the stem); the other identifier covers the remaining way(s) (the
+#     through road / crossbar).
+#
+# Each entry is packed into a single Python int to keep memory reasonable on
+# country-sized PBFs:
+#   packed = (road_key_id << 1) | int(is_terminating)
+# We never need more than ~20 way memberships per node in practice, so the
+# 1-bit / 31-bit split is safe.
+
+class _JunctionScanner(osmium.SimpleHandler):
+    """Build node_id → list of packed (road_key_id, is_term) entries for every
+    drivable-way membership.  Also collect the set of nodes touched by any
+    `*_link` way (motorway_link, trunk_link, primary_link, secondary_link,
+    tertiary_link) so the post-processor can reject ramp / slip-road shapes,
+    which are geometrically T-like but never carry a yield obligation.
+
+    ver2 also collects a way-graph for the chain-based κ pass (Pass 1.6):
+      • way_records  — way_id → (refs_tuple, highway, name, ref, oneway)
+      • endpoint_adj — node_id → [way_id, …], keyed on first/last node only
+        (way endpoints), so chains extend only where ways genuinely connect
+        end-to-end."""
+
+    def __init__(self):
+        super().__init__()
+        self._key_id      = {}                              # road_key str → small int
+        self.junction_info = collections.defaultdict(list)  # node_id → [packed int, ...]
+        self.link_nodes   = set()                           # nodes touched by any *_link way
+        self.way_records  = {}                              # way_id → (refs, hw, name, ref, oneway)
+        self.endpoint_adj = collections.defaultdict(list)   # endpoint node_id → [way_id, ...]
+        self.n_ways       = 0
+
+    def way(self, w):
+        hw = w.tags.get('highway') or ''
+        if hw not in _DRIVABLE:
+            return
+        if len(w.nodes) < 2:
+            return
+        rk  = _t_junction_road_key(w.tags)
+        kid = self._key_id.get(rk)
+        if kid is None:
+            kid = len(self._key_id)
+            self._key_id[rk] = kid
+
+        is_link    = hw.endswith('_link')
+        refs_tuple = tuple(nd.ref for nd in w.nodes)
+        first_ref  = refs_tuple[0]
+        last_ref   = refs_tuple[-1]
+        info       = self.junction_info
+        links      = self.link_nodes
+        for ref in refs_tuple:
+            is_term = (ref == first_ref) or (ref == last_ref)
+            info[ref].append((kid << 1) | int(is_term))
+            if is_link:
+                links.add(ref)
+
+        # ver2: way-graph for the chain-based κ pass (Pass 1.6).
+        self.way_records[w.id] = (
+            refs_tuple, hw,
+            w.tags.get('name') or '',
+            w.tags.get('ref')  or '',
+            (w.tags.get('oneway') or '') == 'yes',
+        )
+        self.endpoint_adj[first_ref].append(w.id)
+        self.endpoint_adj[last_ref].append(w.id)
+
+        self.n_ways += 1
+        if self.n_ways % 500_000 == 0:
+            print(f"    drivable ways scanned: {self.n_ways:,}", flush=True)
+
+
+def _detect_t_junctions(junction_info, key_id_map, link_nodes):
+    """Return dict: node_id → stem road_key string.
+
+    Only nodes that satisfy the T-junction rule appear in the result.  Nodes
+    touched by any `*_link` way are excluded up-front — slip-roads/ramps look
+    geometrically like a T (link terminates against a through main road) but
+    do not carry a yield obligation and should never trigger pre-braking.
+    The stored road_key identifies the *stem* way (the unique terminating
+    road).  Pass 2 uses this to tag T-Junction only on the stem-side way — the
+    through-road segments that share the junction node stay un-tagged so a
+    driver passing straight through the junction is not slowed.
+    """
+    id_to_key = {v: k for k, v in key_id_map.items()}
+    out = {}
+    for nid, entries in junction_info.items():
+        if nid in link_nodes:
+            continue
+        n = len(entries)
+        if n != 2 and n != 3:
+            continue
+
+        # Group packed entries by road_key_id; track total + terminating count
+        # per group.  Two small dicts (cheap) avoid building a list-of-lists.
+        groups_total = {}
+        groups_term  = {}
+        for v in entries:
+            kid     = v >> 1
+            is_term = v & 1
+            groups_total[kid] = groups_total.get(kid, 0) + 1
+            groups_term[kid]  = groups_term.get(kid, 0)  + is_term
+
+        if len(groups_total) != 2:
+            continue
+
+        # Two-variable form, matching GrtTest.py's overwrite-then-check semantics.
+        # A second group that *also* qualifies as stem (total=1, term=1) must
+        # overwrite the first stem_kid rather than be promoted to "through".
+        # This rejects bridge-boundary and end-to-end-continuation nodes where
+        # the same physical road is split into two ways with different
+        # `official_ref` values — both groups look like stems, neither is a
+        # genuine through-road, so the node is not a T-junction.
+        stem_kid    = None
+        through_kid = None
+        for kid, total in groups_total.items():
+            term_count = groups_term[kid]
+            if total == 1 and term_count == 1:
+                stem_kid = kid
+            else:
+                through_kid = kid
+
+        if stem_kid is not None and through_kid is not None:
+            out[nid] = id_to_key[stem_kid]
+    return out
+
+
+def _blocked_kappa_nodes(junction_info):
+    """Return the set of node ids that must NOT receive a computed κ.
+
+    Two classes, both of which produce curvature that is an artefact of how
+    OSM ways meet rather than a property of the road being driven:
+
+      • junction nodes — ≥3 drivable-way memberships.  At a crossroads two
+        chains pass through the same node and each stamps its own κ there;
+        neither value describes the road the driver is actually on.  The
+        threshold matches parity_check_ver2.py's `WAY_COUNT_THRESHOLD = 3`
+        hard gate.
+      • dead-end nodes — exactly one membership, at which the way terminates.
+        Nothing continues, so the geometry has no through-curvature.
+
+    A node whose single way visits it twice (a self-touching / closed way)
+    counts as 2 memberships and is therefore not blocked here; the chains such
+    a way belongs to repeat a node id and are already skipped wholesale by the
+    ring check in _build_chains_and_kappa.
+    Counting memberships rather than distinct way ids can only over-count, so
+    this rule can only ever block more nodes than the parity gate requires —
+    the gate asserts "≥3-way ⇒ κ == 0", never the converse.
+
+    Blocked nodes keep their place in the chain geometry; only the κ emitted
+    at them is dropped (see _build_chains_and_kappa).  Their hazard tags are
+    unaffected — hazards flow through tagged_nodes / t_junction_stems, which
+    are independent of chain_kappa.
+    """
+    blocked = set()
+    for nid, entries in junction_info.items():
+        n = len(entries)
+        if n >= 3:
+            blocked.add(nid)
+        elif n == 1 and (entries[0] & 1):     # sole membership, way terminates here
+            blocked.add(nid)
+    return blocked
+
+
+# ── Pass 1.6: way-chain builder + chain-wide curvature ───────────────────────
+#
+# Curvature κ is computed over *chains* of topologically-connected ways rather
+# than one OSM way at a time. A real curve straddling a way boundary is then a
+# single continuous curve, not two half-curves whose apex is lost to the
+# per-way endpoint drop.  Output is a global {node_id → κ} dict consumed by
+# Pass 2.  No tile-format change — each node's chain-computed κ is written into
+# its existing per-way record.
+
+# WayRec tuple layout (see _JunctionScanner.way_records).
+_WR_REFS, _WR_HW, _WR_NAME, _WR_REF, _WR_ONEWAY = 0, 1, 2, 3, 4
+
+# Bearing-continuity gate (Menger curvature, 1/m) for the fall-through tier —
+# a loose plausibility check that rejects only absurdly sharp "continuations".
+_BEARING_KAPPA_MAX     = 0.15
+_BEARING_KAPPA_MAX_HW  = 0.10                       # tighter for the freeway family
+_FREEWAY_HW            = {'motorway', 'motorway_link', 'trunk', 'trunk_link'}
+_M_PER_DEG             = 111320.0
+
+
+def _three_point_kappa(a, b, c):
+    """Menger curvature (1/m) of three (lat, lon) points via a local flat
+    projection at `b`'s latitude. 0.0 when degenerate."""
+    if a is None or b is None or c is None:
+        return 0.0
+    cos0 = math.cos(math.radians(b[0])) or 1e-9
+    ax, ay = a[1] * _M_PER_DEG * cos0, a[0] * _M_PER_DEG
+    bx, by = b[1] * _M_PER_DEG * cos0, b[0] * _M_PER_DEG
+    cx, cy = c[1] * _M_PER_DEG * cos0, c[0] * _M_PER_DEG
+    d_ab = math.hypot(ax - bx, ay - by)
+    d_bc = math.hypot(bx - cx, by - cy)
+    d_ac = math.hypot(ax - cx, ay - cy)
+    if d_ab < 1e-6 or d_bc < 1e-6 or d_ac < 1e-6:
+        return 0.0
+    area2 = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay))
+    return 2.0 * area2 / (d_ab * d_bc * d_ac)         # 4·Area / (a·b·c)
+
+
+def _build_chains_and_kappa(way_records, endpoint_adj, node_arr, blocked_nodes):
+    """Build chains of topologically-connected ways and compute curvature κ
+    over each chain's whole concatenated geometry.  Returns {node_id → κ}.
+
+    A chain is greedily grown forward + backward from each unvisited seed way.
+    Continuation at a way endpoint mirrors the runtime NextWay priority:
+    identical `name` → exact `ref` → partial `ref` → bearing continuity.  The
+    first tier with exactly one one-way-consistent candidate continues the
+    chain; ≥2 candidates in a tier is a true junction and terminates it.
+    `*_link` ramps are transparent — never a candidate, so a slip-road peeling
+    off a through-road does not fork the chain.  A chain also terminates at a
+    σ-class change (so each chain has a single Gaussian σ) and at a road-
+    importance change (so a minor road never absorbs a major one).
+
+    Nodes in `blocked_nodes` (≥3-way junctions and dead ends — see
+    _blocked_kappa_nodes) stay in the geometry that feeds the smoothing but
+    receive no κ of their own.
+
+    Seeds are iterated least-important road type first, way id breaking ties,
+    so a node that two chains would both write ends up holding the more
+    important road's κ.  Candidate sets are sorted — fully deterministic.
+    """
+    from mapd_sim import Position, get_curvatures, get_average_curvatures
+
+    CURVATURE_NOISE_FLOOR = 1e-6
+    DROP_PER_END          = 2          # L⁴ + 3-pt-MA natural endpoint drop
+
+    ids  = node_arr['id']
+    lats = node_arr['lat']
+    lons = node_arr['lon']
+
+    def _coord(nid):
+        i = int(np.searchsorted(ids, nid))
+        if 0 <= i < len(ids) and ids[i] == nid:
+            return (float(lats[i]), float(lons[i]))
+        return None
+
+    def _emitted(way_id, flip):
+        refs = way_records[way_id][_WR_REFS]
+        return tuple(reversed(refs)) if flip else refs
+
+    def _pick(cur_id, cur_flip, junction, visited, chain_sigma, chain_rank, forward):
+        """Return (next_way_id, next_flip) to extend into, or None to stop.
+        `forward` True extends the chain tail, False extends the head."""
+        cur = way_records[cur_id]
+        cands = []
+        for cid in sorted(set(endpoint_adj.get(junction, ()))):
+            if cid == cur_id or cid in visited:
+                continue
+            crec = way_records.get(cid)
+            if crec is None:
+                continue
+            crefs    = crec[_WR_REFS]
+            at_first = (crefs[0]  == junction)
+            at_last  = (crefs[-1] == junction)
+            if at_first == at_last:            # touches at neither, or both (loop)
+                continue
+            if crec[_WR_HW].endswith('_link'):  # ramps are transparent
+                continue
+            if _sigma_for_highway(crec[_WR_HW]) != chain_sigma:
+                continue
+            # road importance: ranks are unique per tag, so this holds a chain
+            # to a single highway tag — a minor road can never absorb a more
+            # important way and stamp its κ onto it.  Stricter than the σ gate
+            # above: residential↔unclassified share σ but not a rank, so they
+            # no longer merge into one chain.
+            if _importance_for_highway(crec[_WR_HW]) != chain_rank:
+                continue
+            # orient so the junction lands at the chain-facing end of `crec`
+            flip_c = (not at_first) if forward else (not at_last)
+            # one-way: a oneway way may only be traversed in native node order
+            if crec[_WR_ONEWAY] and flip_c:
+                continue
+            cands.append((cid, flip_c, crec))
+        if not cands:
+            return None
+
+        cur_emit = _emitted(cur_id, cur_flip)
+        prev2    = cur_emit[-2] if forward else cur_emit[1]
+        c_prev2  = _coord(prev2)
+        c_junc   = _coord(junction)
+        kappa_max = (_BEARING_KAPPA_MAX_HW if cur[_WR_HW] in _FREEWAY_HW
+                     else _BEARING_KAPPA_MAX)
+
+        def _bearing_ok(cid, flip_c):
+            cemit = _emitted(cid, flip_c)
+            nxt2  = cemit[1] if forward else cemit[-2]
+            return _three_point_kappa(c_prev2, c_junc, _coord(nxt2)) <= kappa_max
+
+        cur_name, cur_ref = cur[_WR_NAME], cur[_WR_REF]
+        cur_tokens = {t.strip() for t in cur_ref.split(';') if t.strip()}
+
+        def _tier_name(crec):
+            return bool(cur_name) and crec[_WR_NAME] == cur_name
+
+        def _tier_ref(crec):
+            return bool(cur_ref) and crec[_WR_REF] == cur_ref
+
+        def _tier_partial(crec):
+            return bool(cur_tokens & {t.strip()
+                                      for t in crec[_WR_REF].split(';') if t.strip()})
+
+        for tier in (_tier_name, _tier_ref, _tier_partial):
+            matched = [(cid, fc) for (cid, fc, crec) in cands if tier(crec)]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) >= 2:
+                return None                    # ambiguous → true junction
+        matched = [(cid, fc) for (cid, fc, _crec) in cands if _bearing_ok(cid, fc)]
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    chain_kappa = {}
+    visited     = set()
+    n_chains    = 0
+    n_multi     = 0
+    n_short     = 0      # chains too short for the L⁴ pipeline (< 5 nodes)
+    n_ring      = 0      # chains skipped — a node id repeats (ring / self-touch)
+    n_blocked   = 0      # κ values discarded at junction / dead-end nodes
+
+    # Least important road type first, way id breaking ties.  Ascending
+    # importance means a more important road's chain is built later, so its κ
+    # is the value left in chain_kappa wherever two chains touch a node.
+    seed_order = sorted(
+        way_records.keys(),
+        key=lambda wid: (_importance_for_highway(way_records[wid][_WR_HW]), wid))
+
+    for seed in seed_order:
+        if seed in visited:
+            continue
+        chain       = collections.deque([(seed, False)])
+        visited.add(seed)
+        chain_sigma = _sigma_for_highway(way_records[seed][_WR_HW])
+        chain_rank  = _importance_for_highway(way_records[seed][_WR_HW])
+
+        # extend the tail (forward)
+        while True:
+            cur_id, cur_flip = chain[-1]
+            tail = _emitted(cur_id, cur_flip)[-1]
+            nxt  = _pick(cur_id, cur_flip, tail, visited, chain_sigma, chain_rank, True)
+            if nxt is None:
+                break
+            chain.append(nxt)
+            visited.add(nxt[0])
+
+        # extend the head (backward)
+        while True:
+            cur_id, cur_flip = chain[0]
+            head = _emitted(cur_id, cur_flip)[0]
+            prv  = _pick(cur_id, cur_flip, head, visited, chain_sigma, chain_rank, False)
+            if prv is None:
+                break
+            chain.appendleft(prv)
+            visited.add(prv[0])
+
+        n_chains += 1
+        if len(chain) > 1:
+            n_multi += 1
+        if n_chains % 50000 == 0:
+            print(f"    chains: {n_chains:,}  κ-nodes: {len(chain_kappa):,}",
+                  flush=True)
+
+        # concatenate node ids — drop each way's first node (shared junction)
+        concat = []
+        for idx, (wid, flip) in enumerate(chain):
+            emit = _emitted(wid, flip)
+            concat.extend(emit if idx == 0 else emit[1:])
+
+        if len(concat) < 2 * DROP_PER_END + 1:        # too short for the L⁴ pipeline
+            n_short += 1
+            continue
+        if len(concat) != len(set(concat)):           # ring / self-touching — skip κ
+            n_ring += 1
+            continue
+
+        positions = []
+        for nid in concat:
+            c = _coord(nid)
+            if c is None:
+                positions = None
+                break
+            positions.append(Position(lat=c[0], lon=c[1]))
+        if positions is None:
+            continue
+
+        curvs = get_curvatures(positions, sigma=chain_sigma)
+        curvs = get_average_curvatures(curvs)
+        for c in curvs:
+            nid = concat[int(c["orig_idx"])]
+            if nid in blocked_nodes:      # ≥3-way junction or dead end → no κ
+                n_blocked += 1
+                continue
+            k = float(c["curvature"])
+            if k > CURVATURE_NOISE_FLOOR:
+                chain_kappa[nid] = k
+
+    print(f"  chains: {n_chains:,} ({n_multi:,} multi-way)  "
+          f"|  κ-nodes: {len(chain_kappa):,}  "
+          f"|  skipped: {n_short:,} short + {n_ring:,} ring  "
+          f"|  κ blocked at {n_blocked:,} junction/dead-end nodes", flush=True)
+    return chain_kappa
+
+
+# ── Pass 2: way distributor ──────────────────────────────────────────────────
+
+def _split_way_at_interior_hazards(nodes, base_meta, chain_kappa):
+    """Return one way_data dict per sub-way after splitting at every hazard
+    that sits at an interior node index.
+
+    The Go runtime's NodeHazardAtJunction() reads only the first/last node of
+    each way.  By splitting we promote every hazard to a sub-way endpoint:
+    the hazard node becomes nodes[-1] of one sub-way AND nodes[0] of the
+    next, so it is visible regardless of approach direction.  Hazards already
+    at index 0 or len-1 of the input do not trigger a split.
+
+    Each sub-way inherits all metadata from base_meta and gets its own bbox
+    computed from its node coordinates.
+
+    ver2 — κ is NOT computed here. It is looked up from `chain_kappa`, the
+    global {node_id → κ} dict built in Pass 1.6 over whole way-chains. A curve
+    spanning a way (or sub-way) boundary therefore keeps its real curvature;
+    splitting only slices an already-computed chain-wide κ sequence.
+
+    Input `nodes` is a list of (lat, lon, haz, node_id) 4-tuples. Emitted
+    sub-way nodes are (lat, lon, haz, curv) 4-tuples; the writer (_write_tiles)
+    unpacks them accordingly. A node absent from `chain_kappa` emits κ = 0.0
+    (chain endpoint / boundary / short isolated way) → runtime live-fallback.
+    """
+    n = len(nodes)
+    interior = [i for i in range(1, n - 1) if nodes[i][2]]
+    if not interior:
+        out_segments = [nodes]
+    else:
+        out_segments = []
+        prev = 0
+        for k in interior:
+            out_segments.append(nodes[prev:k + 1])  # include hazard node as endpoint
+            prev = k
+        out_segments.append(nodes[prev:])
+
+    results = []
+    for seg in out_segments:
+        if len(seg) < 2:
+            continue
+        seg_lats = [p[0] for p in seg]
+        seg_lons = [p[1] for p in seg]
+
+        # Re-pack: (lat, lon, haz, node_id) → (lat, lon, haz, curv). κ comes
+        # from the chain-wide Pass 1.6 result; nodes not in chain_kappa emit
+        # 0.0 (chain-endpoint drop, or a short isolated way) → runtime live
+        # fallback. The tile writer expects the 4-tuple (lat, lon, haz, curv).
+        seg_with_curv = [
+            (lat, lon, haz, chain_kappa.get(node_id, 0.0))
+            for (lat, lon, haz, node_id) in seg
+        ]
+
+        sub = dict(base_meta)
+        sub['nodes']  = seg_with_curv
+        sub['minLat'] = min(seg_lats)
+        sub['minLon'] = min(seg_lons)
+        sub['maxLat'] = max(seg_lats)
+        sub['maxLon'] = max(seg_lons)
+        results.append(sub)
+    return results
+
+
+class _WayDistributor(osmium.SimpleHandler):
+    """Resolve way-node coordinates and assign each way to its tile areas."""
+
+    def __init__(self, node_arr, tagged_nodes, t_junction_stems, chain_kappa):
+        super().__init__()
+        self._node_arr    = node_arr
+        self._tagged      = tagged_nodes
+        self._tj_stems    = t_junction_stems   # node_id → stem road_key string
+        self._chain_kappa = chain_kappa        # ver2: node_id → chain-computed κ
+        self.areas        = collections.defaultdict(list)
+        self.n_ways       = 0
+        self.n_placed     = 0
+        self.n_subways    = 0
+
+    def way(self, w):
+        if len(w.nodes) < 2:
+            return
+        if (w.tags.get('highway') or '') not in _DRIVABLE:
+            return
+
+        # Collect referenced node IDs
+        refs = np.array([nd.ref for nd in w.nodes], dtype=np.int64)
+
+        # Vectorised binary search in sorted node_arr
+        node_arr = self._node_arr
+        idx      = np.searchsorted(node_arr['id'], refs)
+        idx_clip = np.minimum(idx, len(node_arr) - 1)
+        found    = node_arr['id'][idx_clip] == refs
+        lats     = np.where(found, node_arr['lat'][idx_clip], 0.0).astype(np.float64)
+        lons     = np.where(found, node_arr['lon'][idx_clip], 0.0).astype(np.float64)
+
+        # Skip way entirely if no node resolved (outside PBF coverage)
+        valid_lats = lats[found]
+        valid_lons = lons[found]
+        if valid_lats.size == 0:
+            return
+
+        w_min_lat = float(valid_lats.min())
+        w_min_lon = float(valid_lons.min())
+        w_max_lat = float(valid_lats.max())
+        w_max_lon = float(valid_lons.max())
+
+        # Build the per-node list (lat, lon, hazard_str, node_id).
+        # Member-node hazards come from the exact node-ID match against
+        # tagged_nodes (stop, give_way, level_crossing, etc).  A T-Junction
+        # hazard is added only for the *stem* way at a junction node — the
+        # stem road_key was decided during pass 1.5 — so the through-road
+        # segments that share the same node are not slowed.  Standalone
+        # hazard nodes not referenced by any way are intentionally ignored.
+        # The OSM node id is carried so _split_way_at_interior_hazards can
+        # look each node's κ up from the Pass-1.6 chain_kappa dict.
+        tagged       = self._tagged
+        tj_stems     = self._tj_stems
+        way_road_key = _t_junction_road_key(w.tags)
+        nodes        = []
+        for i in range(len(refs)):
+            ref = int(refs[i])
+            haz = tagged.get(ref, '')
+            if not haz and tj_stems.get(ref) == way_road_key:
+                haz = _T_JUNCTION_HAZARD
+            nodes.append((float(lats[i]), float(lons[i]), haz, ref))
+
+        tags = w.tags
+        try:
+            lanes = min(255, int(tags.get('lanes') or 0))
+        except (ValueError, TypeError):
+            lanes = 0
+
+        base_meta = {
+            'name':             tags.get('name')              or '',
+            'ref':              tags.get('ref')               or '',
+            'highway':          tags.get('highway')           or '',
+            'hazard':           tags.get('hazard')            or '',
+            'maxSpeed':         _parse_maxspeed(tags.get('maxspeed')         or ''),
+            'maxSpeedForward':  _parse_maxspeed(tags.get('maxspeed:forward') or ''),
+            'maxSpeedBackward': _parse_maxspeed(tags.get('maxspeed:backward')or ''),
+            'advisorySpeed':    _parse_maxspeed(tags.get('maxspeed:advisory')or ''),
+            'lanes':            lanes,
+            'oneWay':           (tags.get('oneway') or '') == 'yes',
+        }
+
+        # Split the way at any interior hazard node.  The runtime's
+        # NodeHazardAtJunction() reads only nodes[0] / nodes[-1], so a hazard
+        # at an interior index would otherwise be invisible.  After splitting,
+        # each sub-way still has full metadata (name / ref / maxSpeed / etc.)
+        # and the hazard becomes nodes[-1] of one sub-way AND nodes[0] of the
+        # next.  Sub-ways are distributed independently so each lands in the
+        # tile(s) its own bbox overlaps.  κ is looked up per node from the
+        # Pass-1.6 chain_kappa dict — splitting only slices it.
+        sub_ways = _split_way_at_interior_hazards(nodes, base_meta, self._chain_kappa)
+
+        self.n_ways += 1
+        any_placed = False
+        for sub in sub_ways:
+            self.n_subways += 1
+            placed = self._distribute(
+                sub, sub['minLat'], sub['minLon'], sub['maxLat'], sub['maxLon'])
+            if placed:
+                any_placed = True
+        if any_placed:
+            self.n_placed += 1
+        if self.n_ways % 500_000 == 0:
+            print(f"    ways: {self.n_ways:,}  sub-ways: {self.n_subways:,}  "
+                  f"placed: {self.n_placed:,}", flush=True)
+
+    def _distribute(self, way_data, w_min_lat, w_min_lon, w_max_lat, w_max_lon):
+        """Add way_data to every tile area whose extended bbox overlaps the way."""
+        # Compute candidate tile-index ranges (slightly over-broad is fine)
+        lat_lo = max(0,    int(math.floor((w_min_lat + 90)  / AREA_BOX)) - 1)
+        lat_hi = min(719,  int(math.floor((w_max_lat + 90)  / AREA_BOX)) + 1)
+        lon_lo = max(0,    int(math.floor((w_min_lon + 180) / AREA_BOX)) - 1)
+        lon_hi = min(1439, int(math.floor((w_max_lon + 180) / AREA_BOX)) + 1)
+
+        placed = False
+        areas  = self.areas
+        for lat_idx in range(lat_lo, lat_hi + 1):
+            t_min_lat = -90.0  + lat_idx * AREA_BOX
+            t_max_lat = t_min_lat + AREA_BOX
+            if w_min_lat > t_max_lat + OVERLAP or w_max_lat < t_min_lat - OVERLAP:
+                continue
+            for lon_idx in range(lon_lo, lon_hi + 1):
+                t_min_lon = -180.0 + lon_idx * AREA_BOX
+                t_max_lon = t_min_lon + AREA_BOX
+                if w_min_lon > t_max_lon + OVERLAP or w_max_lon < t_min_lon - OVERLAP:
+                    continue
+                areas[(lat_idx, lon_idx)].append(way_data)
+                placed = True
+        return placed
+
+
+# ── Tile writer ───────────────────────────────────────────────────────────────
+
+def _write_tiles(areas, output_dir, schema):
+    os.makedirs(output_dir, exist_ok=True)
+    n_written   = 0
+    total_bytes = 0
+    t_last      = time.time()
+
+    for (lat_idx, lon_idx), ways in areas.items():
+        min_lat = -90.0  + lat_idx * AREA_BOX
+        min_lon = -180.0 + lon_idx * AREA_BOX
+        max_lat = min_lat + AREA_BOX
+        max_lon = min_lon + AREA_BOX
+
+        # Directory grouping (matches Go GroupPos)
+        g_lat = int(math.floor(min_lat / GROUP_BOX) * GROUP_BOX)
+        g_lon = int(math.floor(min_lon / GROUP_BOX) * GROUP_BOX)
+        dir_path = os.path.join(output_dir, str(g_lat), str(g_lon))
+        os.makedirs(dir_path, exist_ok=True)
+
+        # Filename: 6 decimal places, matching Go's fmt.Sprintf("%f", v)
+        fname = f"{min_lat:f}_{min_lon:f}_{max_lat:f}_{max_lon:f}"
+        fpath = os.path.join(dir_path, fname)
+
+        # Build Cap'n Proto message
+        msg = schema.Offline.new_message()
+        msg.minLat  = min_lat
+        msg.minLon  = min_lon
+        msg.maxLat  = max_lat
+        msg.maxLon  = max_lon
+        msg.overlap = OVERLAP
+
+        way_list = msg.init('ways', len(ways))
+        for i, wd in enumerate(ways):
+            w = way_list[i]
+            w.name             = wd['name']
+            w.ref              = wd['ref']
+            w.highway          = wd['highway']
+            w.hazard           = wd['hazard']
+            w.maxSpeed         = wd['maxSpeed']
+            w.maxSpeedForward  = wd['maxSpeedForward']
+            w.maxSpeedBackward = wd['maxSpeedBackward']
+            w.advisorySpeed    = wd['advisorySpeed']
+            w.lanes            = wd['lanes']
+            w.oneWay           = wd['oneWay']
+            w.minLat           = wd['minLat']
+            w.minLon           = wd['minLon']
+            w.maxLat           = wd['maxLat']
+            w.maxLon           = wd['maxLon']
+
+            node_list = w.init('nodes', len(wd['nodes']))
+            for j, (lat, lon, hazard, curvature) in enumerate(wd['nodes']):
+                nd           = node_list[j]
+                nd.latitude  = lat
+                nd.longitude = lon
+                if hazard:
+                    nd.hazard = hazard
+                if curvature > 0:               # zero stays implicit → runtime live-fallback
+                    nd.curvature = curvature
+
+        # write_packed needs a real fd (BytesIO has none) — write directly
+        with open(fpath, 'wb') as f:
+            msg.write_packed(f)
+
+        n_written   += 1
+        total_bytes += os.path.getsize(fpath)
+
+        now = time.time()
+        if now - t_last >= 10.0:
+            print(f"    tiles written: {n_written:,}  ({total_bytes / 1e6:.0f} MB)", flush=True)
+            t_last = now
+
+    return n_written, total_bytes
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    pbf_path   = _get_pbf_path()
+    output_dir = os.path.join(os.path.dirname(os.path.abspath(pbf_path)), "offline")
+
+    print(f"PBF  : {pbf_path}")
+    print(f"Tiles: {output_dir}")
+    print()
+
+    schema = _load_schema()
+
+    # ── Pass 1: collect node coordinates ────────────────────────────────────
+    t0 = time.time()
+    print("Pass 1: collecting node coordinates …")
+    collector = _NodeCollector()
+    collector.apply_file(pbf_path)
+    node_arr = collector.build_array()
+    t1 = time.time()
+    print(f"  {len(node_arr):,} nodes  |  {len(collector.tagged_nodes):,} hazard nodes  "
+          f"|  array {len(node_arr) * 16 / 1e9:.2f} GB  |  {t1 - t0:.0f}s\n")
+
+    tagged_nodes = collector.tagged_nodes
+    del collector   # free the collector wrapper now that we've handed off the dict
+
+    # ── Pass 1.5: T-junction detection + way-graph over drivable ways ───────
+    print("Pass 1.5: scanning ways for T-junctions …")
+    scanner = _JunctionScanner()
+    scanner.apply_file(pbf_path)
+    t_junction_stems = _detect_t_junctions(scanner.junction_info, scanner._key_id,
+                                           scanner.link_nodes)
+    # Nodes excluded from the κ pass: ≥3-way junctions and dead ends.  Derived
+    # from junction_info, which is then released — Pass 1.6 does not need it.
+    kappa_blocked        = _blocked_kappa_nodes(scanner.junction_info)
+    scanner.junction_info = None
+    n_road_keys      = len(scanner._key_id)
+    n_drivable       = scanner.n_ways
+    n_link_nodes     = len(scanner.link_nodes)
+    t1b = time.time()
+    print(f"  {n_drivable:,} drivable ways  |  {n_road_keys:,} unique road identifiers  "
+          f"|  {n_link_nodes:,} *_link-touched nodes  "
+          f"|  {len(t_junction_stems):,} T-junction nodes (stem-tagged)  "
+          f"|  {len(kappa_blocked):,} nodes blocked from κ  "
+          f"|  {t1b - t1:.0f}s\n")
+
+    # ── Pass 1.6: build way-chains and compute κ across way boundaries ──────
+    print("Pass 1.6: building way-chains and computing curvature …")
+    chain_kappa = _build_chains_and_kappa(scanner.way_records,
+                                          scanner.endpoint_adj, node_arr,
+                                          kappa_blocked)
+    del scanner       # free junction_info / way_records / endpoint_adj
+    t1c = time.time()
+    print(f"  {t1c - t1b:.0f}s\n")
+
+    # ── Pass 2: distribute ways into tile areas ──────────────────────────────
+    print("Pass 2: distributing ways to tiles …")
+    distributor = _WayDistributor(node_arr, tagged_nodes, t_junction_stems, chain_kappa)
+    distributor.apply_file(pbf_path)
+    t2 = time.time()
+    print(f"  {distributor.n_ways:,} ways  ({distributor.n_subways:,} sub-ways after hazard splits)  "
+          f"→  {len(distributor.areas):,} non-empty tiles  |  {t2 - t1c:.0f}s\n")
+
+    del node_arr  # free before write phase to reduce peak RAM
+
+    # ── Write tiles ──────────────────────────────────────────────────────────
+    print("Writing tiles …")
+    n_written, total_bytes = _write_tiles(distributor.areas, output_dir, schema)
+    t3 = time.time()
+
+    print(f"\nDone — {n_written:,} tiles, {total_bytes / 1e6:.1f} MB  "
+          f"({t3 - t2:.0f}s write, {t3 - t0:.0f}s total)")
+    print(f"Output: {output_dir}")
+    print()
+    print("To deploy to comma4:")
+    print(f"  rsync -av {output_dir}/ comma4:/data/media/0/osm/offline/")
+
+
+if __name__ == '__main__':
+    main()

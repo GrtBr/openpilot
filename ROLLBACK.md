@@ -2,10 +2,10 @@
 
 | What | Where on GitHub |
 |---|---|
-| Code, frozen | `GrtBr/openpilot`, branch `rollback-0.11.2` (do not push to it) |
+| Code, frozen | `GrtBr/openpilot`, branch `rollback-0.11.2` (frozen: driving code must not change) |
 | Map tiles | release `map-tiles-2026-12-17` in the same repo: `ver4` (new) and `ver3b` (on the car until 2026-12-17) |
 | mapd program | in the code: `third_party/mapd/mapd`; source `GrtBr/mapd`, branch `fix/shared-route-straight`, `f389f05` |
-| Tile generator | `GrtBr/sunnypilot`, branch `precompute-curvature-and-added-stop-signs`, `300e6f1975` |
+| Tile generator | in the code: `tile_generator/` (see its README) |
 
 System software: 0.11.2 needs AGNOS 18.7. If the device has another version it downloads 18.7 on first start and
 **waits for you to confirm on its screen**. Use Wi-Fi and keep it powered.
