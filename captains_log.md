@@ -9,10 +9,31 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
-## 2026-12-16 — tile generator ver4: no more U-turn predictions at carriageway merges, committed, NOT built or deployed
+## 2026-12-17 — ver4 tiles built for the whole country and published with a rollback point, NOT deployed
+
+No driving code changed. The car still runs the 2026-10-12 ver3b tiles. The operator plans to move the device to a newer
+openpilot, so everything needed to come back is now on GitHub. Steps: `ROLLBACK.md`.
+
+WHAT. Release `map-tiles-2026-12-17`: tile sets `ver4` (sunnypilot `300e6f1975`, built on the operator's PC) and `ver3b` (exact copy of the
+car's, 2049 of 2049 md5 match), checksums, `restore_tiles.sh`. Branch `rollback-0.11.2`: this branch frozen at this commit.
+All code files on the car hash-match this branch; only .md notes differ.
+
+VERIFIED, ver4 against the car's ver3b.
+- 2049 tiles in both, all readable, identical road points. Hazards: 30 T-Junctions removed, none added, nothing else
+  changed. Tags: lanes set to unknown on 1,911 merge stretches, nothing else.
+- Kappa: about 750,000 points that were 0 now have a value, so curve limits also move away from the merges.
+- Garden Route, every way and direction: U-turn predictions 427 -> 347, none created. Limits 5+ km/h lower at 518 places, higher at 985.
+- 44 recorded drives: less braking 40 times (both 15 Dec bookmarks clear), more braking 20 times, all mild (largest:
+  George Road 54 -> 45, driven at 48-50; tight corners around Platinum Drive 20-25 -> 17-18).
+
+NOT VERIFIED. Never driven. Outside the Garden Route only the tile contents were checked, not mapd's behaviour on them.
+
+---
+
+## 2026-12-16 — tile generator ver4: no more U-turn predictions at carriageway merges, built 2026-12-17, NOT deployed
 
 No code in this checkout changed; the car still runs the 2026-10-12 ver3b tiles. Generator change: sunnypilot `300e6f1975`
-(branch `precompute-curvature-and-added-stop-signs`, local commit, not pushed).
+(branch `precompute-curvature-and-added-stop-signs`, pushed 2026-12-16).
 
 WHY. Route 00000411, 2026-12-15, two bookmarks on Knysna St, George (12:37:57 and 12:39:07 SAST): the car braked on a
 straight road at up to -0.65 m/s^2 until the driver pressed gas. `mapCurveSpeed` was 52.8 and 31.2 km/h. Replaying the GPS
