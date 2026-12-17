@@ -15,9 +15,37 @@ Not on GitHub: drive recordings, logs, and the device's settings and keys.
 
 **Good to know**
 - 0.11.2 needs system software (AGNOS) 18.7. If the device has another version, it downloads 18.7 on the first start and
-  **waits for a confirmation on its screen**. Openpilot does not start before that. Over ssh it looks like a hang.
+  **waits for a confirmation on its screen**. Over ssh it looks like a hang.
+- **Coming from openpilot 1.0 or newer? Read the next section first.** Its system software is newer than 18.7, and going
+  back down has never been tried.
 - Car parked, device on Wi-Fi and on steady power until it has restarted.
 - Never run scons on this branch. It is prebuilt.
+
+## Risk: going back from openpilot 1.0 (added 2026-12-17)
+
+openpilot 1.0 runs on AGNOS 20.8. Rolling back therefore also means installing the older 18.7. Found by reading the code of
+both versions; **nothing here has been tried on a device**.
+
+- **Do not switch to `rollback-0.11.2` with 1.0's own updater** (choosing the branch on the screen). It looks for the list of
+  system files in two places, and this branch has it in neither, so the update should fail. Use Part B.
+- **0.11.2 may not manage the step down by itself.** It uses its own old installer, which was made for 18.x. A comment in 1.0's
+  start script says some older releases cannot change the system software from a newer one. Whether that includes 0.11.2 is
+  unknown. If the installer fails, 0.11.2 tries to start anyway, on the wrong system version. Part A depends on this step too.
+- **Possibly safer: let 1.0 install 18.7 before the swap.** Do B1, then the download and `CODE OK` check of B2. Then, with 1.0
+  still in `/data/openpilot`:
+
+  ```bash
+  # block: agnos (untried; only when coming from 1.0 or newer; downloads about 1.1 GB)
+  nohup /data/openpilot/openpilot/common/hardware/comma/agnos.py --swap /data/openpilot_0112/openpilot/system/hardware/tici/agnos.json > /data/agnos.log 2>&1 &
+  ```
+
+  It is done when the command has ended and `tail /data/agnos.log` shows `Swap successful`. **Do not reboot yet**: with 1.0 still
+  in place, the device would go back to 20.8. Do the B2 swap, B3 and B4 first, then reboot. If it does not show
+  `Swap successful`, stop: do not swap the folders.
+- **Before starting:** the owner is at the device, it has steady power and Wi-Fi, and everything worth keeping is saved. Be ready
+  for a full reset of the device if it does not start.
+- The 18.7 files come from comma's server. They were still there on 2026-12-17. If comma removes them, this rollback no
+  longer works.
 
 ## Part A: by hand
 
@@ -60,6 +88,8 @@ cd /data/openpilot_0112 && git fsck --no-progress && [ -z "$(git status --porcel
   && echo "5003bea85d60b8666b649bd11abead4b  third_party/mapd/mapd" | md5sum -c --quiet && echo CODE OK
 ```
 
+Coming from 1.0 or newer: do the `agnos` block from the risk section now, before the swap.
+
 Swap. The old version stays beside it as `openpilot_before_rollback_<date>`:
 
 ```bash
@@ -97,7 +127,7 @@ sync
 
 ```bash
 # block: verify
-cat /VERSION    # must be 18.7
+cat /VERSION    # must be 18.7; if not, do not drive: see the risk section
 cd /data/openpilot && git branch --show-current    # must be rollback-0.11.2
 export GIT_INDEX_FILE=/tmp/verify_index; git read-tree HEAD && git status --porcelain --untracked-files=no; unset GIT_INDEX_FILE    # reads every file again: must print nothing
 cat /data/media/0/grt/SmartCruiseControl*    # 1 and 1
@@ -118,6 +148,9 @@ take over. When the car drives well, delete `/data/openpilot_before_rollback_*` 
 ```bash
 cd /data && mv openpilot openpilot_0112 && mv openpilot_before_rollback_<date> openpilot && sync && sudo reboot
 ```
+
+If the old version is 1.0 or newer, it installs its own system software again on the first start and may wait for a
+confirmation on the screen.
 
 ## Using the tiles on a newer openpilot
 

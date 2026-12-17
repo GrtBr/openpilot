@@ -9,6 +9,16 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
+## 2026-12-17 — `ROLLBACK.md`: risk of going back from openpilot 1.0 (AGNOS 20.8 -> 18.7), nothing deployed
+
+Found by reading upstream 1.0. Its updater looks for `openpilot/system/hardware/comma/agnos.json`, then
+`system/hardware/tici/agnos.json`; `rollback-0.11.2` has neither, so switching branch on the screen should fail. 0.11.2 would
+step AGNOS down with its own old installer, untried from 20.8. Added: the risk section, an untried `agnos` block that lets 1.0
+install 18.7 before the folder swap, and a note under Undo. Verified: file paths in the branch, the 18.7 downloads are online,
+all command blocks parse. Nothing was run on a device.
+
+---
+
 ## 2026-12-17 — `ROLLBACK.md` rewritten as a full restore procedure, nothing deployed
 
 Part A by hand, Part B over ssh: look, download beside the running version, check, swap, tiles, switches, verify, undo. The Part B
