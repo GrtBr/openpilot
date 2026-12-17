@@ -9,6 +9,14 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ---
 
+## 2026-12-17 — `ROLLBACK.md` rewritten as a full restore procedure, nothing deployed
+
+Part A by hand, Part B over ssh: look, download beside the running version, check, swap, tiles, switches, verify, undo. The Part B
+code, switch and verify commands were run as written against a simulated device folder: they swap correctly, refuse a bad
+download, and find a one-byte corruption with unchanged size and time. A rollback on the comma4 itself is still untried.
+
+---
+
 ## 2026-12-17 — tile generator moved into this repo (`tile_generator/`), nothing deployed
 
 Operator is deleting the sunnypilot repo. The ver4 tile generator, its helper, checks and tests are here unchanged from
