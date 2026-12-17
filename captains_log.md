@@ -11,10 +11,10 @@ The two branches diverge — changes logged here are not present there unless ch
 
 ## 2026-12-17 — tile generator moved into this repo (`tile_generator/`), nothing deployed
 
-Operator is deleting the sunnypilot repo. The tile generation Python files are copied here unchanged from sunnypilot
-`300e6f1975`, with a README. Nothing in openpilot imports them. `ROLLBACK.md` points here now, and `rollback-0.11.2` was moved
+Operator is deleting the sunnypilot repo. The ver4 tile generator, its helper, checks and tests are here unchanged from
+sunnypilot `300e6f1975`, with a README. Older versions were removed at the operator's request (they are in commit `686df6f1cc`). Nothing in openpilot imports them. `ROLLBACK.md` points here now, and `rollback-0.11.2` was moved
 forward to include this; no driving code differs. Older entries that cite sunnypilot commits for the generator refer to
-that repo's history. Verified: both unit test files pass from the new folder.
+that repo's history. Verified: `test_merge_order_ver4.py` 12 passed from the new folder.
 
 ---
 
